@@ -41,7 +41,7 @@ namespace SystemDiagram_AddConnectorModule.Logic
                         "RU_MiniDP_Plug"
                     }
                 },
-                { "USB接口", new List<string>
+                { "音频类接口", new List<string>
                     {
                         "RU_X3m_Plug",
                         "RU_X4m_Plug",
@@ -53,7 +53,7 @@ namespace SystemDiagram_AddConnectorModule.Logic
                         "RU_X6f_Plug"
                     }
                 },
-                { "音频接口", new List<string>
+                { "音箱类接口", new List<string>
                     {
                         "RU_PHX_Plug",
                         "RU_NL4m_Plug",

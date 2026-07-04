@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using ZwSoft.ZwCAD.ApplicationServices;
 using ZwSoft.ZwCAD.Colors;
 using ZwSoft.ZwCAD.DatabaseServices;
@@ -10,19 +11,17 @@ namespace SystemDiagram_AddConnectorModule.Logic
 {
     /// <summary>
     /// 接插件绘制引擎。
-    /// 负责完整的绘制流程：
-    /// 1. 框选多线段/直线，自动识别端点
-    /// 2. 用圆标记选中的端点
-    /// 3. 在端点处插入接插件属性块
+    /// 交互流程：
+    /// 1. 反复框选端点区域 — 首次框选显示红色圆(选中)，再次框选已选端点则取消(删除圆)
+    /// 2. 右键/回车确认选择，ESC 取消操作
+    /// 3. 确认后在所有选中端点处插入接插件属性块(不旋转，rotation=0)
+    /// 4. 删除所有标记圆
     /// </summary>
     public class ConnectorDrawingEngine
     {
         private readonly string _blockName;
-
-        /// <summary>
-        /// 标记圆的半径
-        /// </summary>
         private const double MarkerCircleRadius = 2.0;
+        private const double PointTolerance = 0.001;
 
         public ConnectorDrawingEngine(string blockName)
         {
@@ -32,7 +31,6 @@ namespace SystemDiagram_AddConnectorModule.Logic
         /// <summary>
         /// 执行完整的接插件绘制流程
         /// </summary>
-        /// <returns>绘制成功返回 true，用户取消返回 false</returns>
         public bool Execute()
         {
             Document doc = Application.DocumentManager.MdiActiveDocument;
@@ -42,21 +40,66 @@ namespace SystemDiagram_AddConnectorModule.Logic
             Editor ed = doc.Editor;
             Database db = doc.Database;
 
-            // Step 1: 框选区域，识别多线段端点
-            RectangleSelectJig rectJig = new RectangleSelectJig();
-            string status = rectJig.SelectRectangle(
-                "\n请框选需要插入接插件的线段端点区域: ");
+            // 已选端点表：端点坐标 → (另一端坐标, 圆ObjectId)
+            var selected = new Dictionary<Point3d, EndpointInfo>(new Point3dComparer());
 
-            if (status != "OK")
+            ed.WriteMessage("\n提示: 框选线段端点区域。右键/回车确认选择，ESC 取消操作。");
+
+            // ========== Phase 1: 框选 + toggle 选择循环 ==========
+            while (true)
             {
-                ed.WriteMessage("\n操作已取消。");
-                return false;
+                // GetPoint: AllowNone=true 时，右键/回车返回 PromptStatus.None
+                //                           ESC 返回 PromptStatus.Cancel
+                PromptPointOptions ppOpts = new PromptPointOptions(
+                    selected.Count == 0
+                        ? "\n指定第一个角点: "
+                        : $"\n已选 {selected.Count} 个端点 — 指定第一个角点: ");
+                ppOpts.AllowNone = true;
+
+                PromptPointResult ppRes = ed.GetPoint(ppOpts);
+
+                // 右键/回车 → 确认选择
+                if (ppRes.Status == PromptStatus.None)
+                {
+                    if (selected.Count == 0)
+                    {
+                        ed.WriteMessage("\n尚未选择任何端点，请先框选。");
+                        continue;
+                    }
+                    break; // 确认，进入插入阶段
+                }
+
+                // ESC → 取消操作
+                if (ppRes.Status == PromptStatus.Cancel)
+                {
+                    EraseAllCircles(selected, db);
+                    ed.WriteMessage("\n操作已取消。");
+                    return false;
+                }
+
+                if (ppRes.Status != PromptStatus.OK)
+                    continue;
+
+                Point3d firstCorner = ppRes.Value;
+
+                // 第二个角点（GetCorner 不支持 AllowNone，ESC 取消本次框选）
+                PromptCornerOptions pcOpts = new PromptCornerOptions(
+                    "\n指定对角点: ", firstCorner);
+
+                PromptPointResult pcRes = ed.GetCorner(pcOpts);
+                if (pcRes.Status != PromptStatus.OK)
+                {
+                    ed.WriteMessage("\n取消本次框选，继续。");
+                    continue;
+                }
+
+                // 在框选区域内查找端点并切换选择状态
+                ToggleEndpointsInRectangle(firstCorner, pcRes.Value, ed, db, selected);
+
+                ed.WriteMessage($"\n当前已选择 {selected.Count} 个端点。继续框选，或右键/回车确认。");
             }
 
-            // Step 2: 在框选区域内查找多线段和直线
-            Point3d firstPt = rectJig.FirstCorner;
-            Point3d secondPt = rectJig.SecondCorner;
-
+            // ========== Phase 2: 插入块并删除圆圈 ==========
             using (DocumentLock dl = doc.LockDocument())
             {
                 Transaction tr = db.TransactionManager.StartTransaction();
@@ -66,81 +109,44 @@ namespace SystemDiagram_AddConnectorModule.Logic
                     BlockTableRecord ms = (BlockTableRecord)tr.GetObject(
                         bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
 
-                    // 使用交叉窗口选择实体
-                    PromptSelectionOptions selOpts = new PromptSelectionOptions();
-                    PromptSelectionResult selRes = ed.SelectCrossingWindow(firstPt, secondPt);
+                    int insertedCount = 0;
 
-                    if (selRes.Status != PromptStatus.OK || selRes.Value == null)
+                    foreach (var kvp in selected)
                     {
-                        ed.WriteMessage("\n未选择到任何实体。操作终止。");
-                        tr.Commit();
-                        return false;
-                    }
+                        Point3d endpoint = kvp.Key;
+                        Point3d otherEndpoint = kvp.Value.OtherEndpoint;
 
-                    bool anyInserted = false;
+                        // 计算插入位置(不旋转，rotation=0)
+                        Point3d insertionPoint = CalculateInsertion(endpoint, otherEndpoint);
 
-                    foreach (SelectedObject selObj in selRes.Value)
-                    {
-                        if (selObj == null)
-                            continue;
+                        bool ok = InsertConnectorBlock(
+                            insertionPoint, 0.0, tr, ms, db, ed, _blockName);
+                        if (ok)
+                            insertedCount++;
 
-                        Entity ent = (Entity)tr.GetObject(selObj.ObjectId, OpenMode.ForRead);
-
-                        Point3d? endpoint = null;
-                        Point3d? otherEndpoint = null;
-
-                        // 处理多线段
-                        if (ent is Polyline pline)
+                        // 删除标记圆
+                        if (kvp.Value.CircleId != ObjectId.Null && kvp.Value.CircleId.IsValid)
                         {
-                            endpoint = FindEndpointInRectangle(pline, rectJig, tr, out otherEndpoint);
-                        }
-                        // 处理直线
-                        else if (ent is Line line)
-                        {
-                            endpoint = FindEndpointInRectangle(line, rectJig, out otherEndpoint);
-                        }
-
-                        if (endpoint.HasValue && otherEndpoint.HasValue)
-                        {
-                            // Step 3: 绘制标记圆
-                            DrawMarkerCircle(endpoint.Value, tr, ms);
-
-                            // Step 4: 计算插入位置和旋转角度
-                            Point3d insertionPoint;
-                            double rotation;
-                            CalculateInsertion(
-                                endpoint.Value,
-                                otherEndpoint.Value,
-                                out insertionPoint,
-                                out rotation);
-
-                            // Step 5: 插入接插件属性块
-                            bool inserted = InsertConnectorBlock(
-                                insertionPoint, rotation, tr, ms, db, ed);
-
-                            if (inserted)
-                                anyInserted = true;
+                            Circle circle = (Circle)tr.GetObject(
+                                kvp.Value.CircleId, OpenMode.ForWrite, true);
+                            circle.Erase();
                         }
                     }
 
                     tr.Commit();
 
-                    if (anyInserted)
-                    {
-                        ed.WriteMessage("\n接插件插入完成。");
-                    }
+                    if (insertedCount > 0)
+                        ed.WriteMessage($"\n成功插入 {insertedCount} 个接插件，标记圆已清除。");
                     else
-                    {
-                        ed.WriteMessage("\n未找到合适的端点，或接插件块不存在。");
-                    }
+                        ed.WriteMessage("\n未插入任何接插件(块定义可能不存在)。");
 
                     ed.UpdateScreen();
                     ed.Regen();
-                    return anyInserted;
+                    return insertedCount > 0;
                 }
                 catch (Exception ex)
                 {
-                    ed.WriteMessage($"\n错误: {ex.Message}");
+                    ed.WriteMessage("\n错误: " + ex.Message);
                     tr.Abort();
                     return false;
                 }
@@ -148,118 +154,145 @@ namespace SystemDiagram_AddConnectorModule.Logic
         }
 
         /// <summary>
-        /// 在多线段中查找框选区域内的端点
+        /// 在框选区域内查找线段端点，并切换其选择状态。
+        /// 未选中的端点 → 绘制红色圆(选中)
+        /// 已选中的端点 → 删除圆(取消选择)
         /// </summary>
-        private Point3d? FindEndpointInRectangle(Polyline pline, RectangleSelectJig rectJig,
-            Transaction tr, out Point3d? otherEndpoint)
+        private void ToggleEndpointsInRectangle(
+            Point3d firstPt, Point3d secondPt,
+            Editor ed, Database db,
+            Dictionary<Point3d, EndpointInfo> selected)
         {
-            otherEndpoint = null;
+            double minX = Math.Min(firstPt.X, secondPt.X);
+            double maxX = Math.Max(firstPt.X, secondPt.X);
+            double minY = Math.Min(firstPt.Y, secondPt.Y);
+            double maxY = Math.Max(firstPt.Y, secondPt.Y);
 
-            Point3d startPoint = pline.StartPoint;
-            Point3d endPoint = pline.EndPoint;
-
-            bool startInside = rectJig.IsPointInside(startPoint);
-            bool endInside = rectJig.IsPointInside(endPoint);
-
-            if (startInside)
+            PromptSelectionResult selRes = ed.SelectCrossingWindow(firstPt, secondPt);
+            if (selRes.Status != PromptStatus.OK || selRes.Value == null)
             {
-                otherEndpoint = endPoint;
-                return startPoint;
-            }
-            if (endInside)
-            {
-                otherEndpoint = startPoint;
-                return endPoint;
-            }
-
-            return null;
-        }
-
-        /// <summary>
-        /// 在直线中查找框选区域内的端点
-        /// </summary>
-        private Point3d? FindEndpointInRectangle(Line line, RectangleSelectJig rectJig,
-            out Point3d? otherEndpoint)
-        {
-            otherEndpoint = null;
-
-            Point3d startPoint = line.StartPoint;
-            Point3d endPoint = line.EndPoint;
-
-            bool startInside = rectJig.IsPointInside(startPoint);
-            bool endInside = rectJig.IsPointInside(endPoint);
-
-            if (startInside)
-            {
-                otherEndpoint = endPoint;
-                return startPoint;
-            }
-            if (endInside)
-            {
-                otherEndpoint = startPoint;
-                return endPoint;
-            }
-
-            return null;
-        }
-
-        /// <summary>
-        /// 绘制标记圆，提醒用户选择了对应的端点
-        /// </summary>
-        private void DrawMarkerCircle(Point3d center, Transaction tr, BlockTableRecord ms)
-        {
-            Circle circle = new Circle();
-            try
-            {
-                circle.Center = center;
-                circle.Radius = MarkerCircleRadius;
-                circle.Color = Color.FromRgb(255, 0, 0); // 红色标记
-                ms.AppendEntity(circle);
-                tr.AddNewlyCreatedDBObject(circle, true);
-            }
-            catch
-            {
-                circle.Dispose();
-                throw;
-            }
-        }
-
-        /// <summary>
-        /// 计算接插件块的插入位置和旋转角度。
-        ///
-        /// 块基点[0,0,0]，左上角[-10, 1.5]，右下角[0, -1.5]
-        /// 块沿X轴负方向延伸10个单位。
-        ///
-        /// 规则：
-        /// - 接插件应在线段上，不超出端点
-        /// - 如果选中起点：插入位置 = 起点 + 10 * 方向(起点→终点)
-        ///   块从起点延伸到起点+10*方向
-        /// - 如果选中终点：插入位置 = 终点
-        ///   块从终点-10*方向延伸到终点
-        /// </summary>
-        private void CalculateInsertion(
-            Point3d selectedEndpoint,
-            Point3d otherEndpoint,
-            out Point3d insertionPoint,
-            out double rotation)
-        {
-            // 计算线段方向（从选中端点指向另一端点）
-            Vector3d direction = otherEndpoint - selectedEndpoint;
-            double length = direction.Length;
-            if (length < 0.0001)
-            {
-                insertionPoint = selectedEndpoint;
-                rotation = 0;
+                ed.WriteMessage("\n未选中任何实体。");
                 return;
             }
-            direction = direction / length; // 归一化
 
-            // 旋转角度 = 线段方向与X轴的夹角
-            rotation = Math.Atan2(direction.Y, direction.X);
+            // 收集本次框选中找到的所有唯一端点
+            var foundEndpoints = new Dictionary<Point3d, Point3d>(new Point3dComparer());
 
-            // 插入位置 = 选中端点 + BlockWidth * 方向
-            // 这样块从选中端点延伸到选中端点+BlockWidth*方向（即块不超出端点）
-            insertionPoint = selectedEndpoint + direction * ConnectorTypes.BlockWidth;
+            Transaction tr = db.TransactionManager.StartTransaction();
+            try
+            {
+                foreach (SelectedObject selObj in selRes.Value)
+                {
+                    if (selObj == null)
+                        continue;
+
+                    Entity ent = (Entity)tr.GetObject(selObj.ObjectId, OpenMode.ForRead);
+
+                    if (ent is Polyline pline)
+                    {
+                        if (IsPointInRect(pline.StartPoint, minX, maxX, minY, maxY))
+                            foundEndpoints[pline.StartPoint] = pline.EndPoint;
+                        if (IsPointInRect(pline.EndPoint, minX, maxX, minY, maxY))
+                            foundEndpoints[pline.EndPoint] = pline.StartPoint;
+                    }
+                    else if (ent is Line line)
+                    {
+                        if (IsPointInRect(line.StartPoint, minX, maxX, minY, maxY))
+                            foundEndpoints[line.StartPoint] = line.EndPoint;
+                        if (IsPointInRect(line.EndPoint, minX, maxX, minY, maxY))
+                            foundEndpoints[line.EndPoint] = line.StartPoint;
+                    }
+                }
+
+                BlockTable bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+                BlockTableRecord ms = (BlockTableRecord)tr.GetObject(
+                    bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+
+                // 切换每个唯一端点的选择状态
+                foreach (var kvp in foundEndpoints)
+                {
+                    Point3d ep = kvp.Key;
+                    Point3d other = kvp.Value;
+
+                    if (selected.ContainsKey(ep))
+                    {
+                        // 取消选择: 删除圆
+                        ObjectId circleId = selected[ep].CircleId;
+                        if (circleId != ObjectId.Null && circleId.IsValid)
+                        {
+                            Circle c = (Circle)tr.GetObject(circleId, OpenMode.ForWrite, true);
+                            c.Erase();
+                        }
+                        selected.Remove(ep);
+                        ed.WriteMessage($"\n  - 取消选择端点: ({ep.X:F1},{ep.Y:F1})");
+                    }
+                    else
+                    {
+                        // 选中: 绘制红色圆标记
+                        ObjectId circleId = DrawMarkerCircle(ep, tr, ms);
+                        selected[ep] = new EndpointInfo
+                        {
+                            OtherEndpoint = other,
+                            CircleId = circleId
+                        };
+                        ed.WriteMessage($"\n  + 选择端点: ({ep.X:F1},{ep.Y:F1})");
+                    }
+                }
+
+                tr.Commit();
+            }
+            catch (Exception ex)
+            {
+                ed.WriteMessage("\n错误: " + ex.Message);
+                tr.Abort();
+            }
+        }
+
+        /// <summary>
+        /// 判断点是否在矩形内
+        /// </summary>
+        private static bool IsPointInRect(Point3d pt,
+            double minX, double maxX, double minY, double maxY)
+        {
+            return pt.X >= minX && pt.X <= maxX && pt.Y >= minY && pt.Y <= maxY;
+        }
+
+        /// <summary>
+        /// 绘制红色标记圆，返回其 ObjectId
+        /// </summary>
+        private ObjectId DrawMarkerCircle(Point3d center, Transaction tr, BlockTableRecord ms)
+        {
+            Circle circle = new Circle();
+            circle.Center = center;
+            circle.Radius = MarkerCircleRadius;
+            circle.Color = Color.FromRgb(255, 0, 0);
+            ms.AppendEntity(circle);
+            tr.AddNewlyCreatedDBObject(circle, true);
+            return circle.ObjectId;
+        }
+
+        /// <summary>
+        /// 计算接插件块的插入位置（块不旋转，rotation=0）。
+        /// 块基点[0,0]，向左延伸10个单位，即块在插入点处覆盖 [X-10, X]。
+        /// 
+        /// 核心规则：块必须完全落在线段内部，不能超出端点。
+        /// - 方向 X>=0（线段从端点向右延伸）：插入点 = 端点 + 10，块覆盖 [端点X, 端点X+10]
+        ///   例：端点(0,0), 另一端点(6000,0) → 插入(10,0)，块覆盖[0,10]
+        /// - 方向 X<0（线段从端点向左延伸）：插入点 = 端点，块覆盖 [端点X-10, 端点X]
+        ///   例：端点(6000,0), 另一端点(0,0) → 插入(6000,0)，块覆盖[5990,6000]
+        /// </summary>
+        private Point3d CalculateInsertion(
+            Point3d selectedEndpoint,
+            Point3d otherEndpoint)
+        {
+            Vector3d dir = otherEndpoint - selectedEndpoint;
+
+            if (dir.X >= 0)
+                // 线段向右/上延伸 → 块放在端点右侧（内侧）
+                return selectedEndpoint + new Vector3d(10, 0, 0);
+            else
+                // 线段向左/下延伸 → 块放在端点处（块向左延伸覆盖内侧）
+                return selectedEndpoint;
         }
 
         /// <summary>
@@ -271,28 +304,27 @@ namespace SystemDiagram_AddConnectorModule.Logic
             Transaction tr,
             BlockTableRecord ms,
             Database db,
-            Editor ed)
+            Editor ed,
+            string blockName)
         {
-            // 检查块是否存在于块表中
             BlockTable bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
 
-            if (!bt.Has(_blockName))
+            if (!bt.Has(blockName))
             {
-                ed.WriteMessage($"\n警告: 块 '{_blockName}' 在当前图形中不存在。");
+                ed.WriteMessage($"\n警告: 块 '{blockName}' 在当前图形中不存在。");
                 return false;
             }
 
-            ObjectId blockId = bt[_blockName];
+            ObjectId blockId = bt[blockName];
 
-            // 创建块引用
             BlockReference br = new BlockReference(insertionPoint, blockId);
             try
             {
-                br.Rotation = rotation;
+                br.Rotation = rotation; // rotation = 0，不旋转
                 ms.AppendEntity(br);
                 tr.AddNewlyCreatedDBObject(br, true);
 
-                // 添加属性引用（如果块定义中包含属性定义）
+                // 添加属性引用
                 BlockTableRecord blockDef = (BlockTableRecord)tr.GetObject(blockId, OpenMode.ForRead);
                 foreach (ObjectId id in blockDef)
                 {
@@ -300,18 +332,10 @@ namespace SystemDiagram_AddConnectorModule.Logic
                     if (defEnt is AttributeDefinition attDef)
                     {
                         AttributeReference attRef = new AttributeReference();
-                        try
-                        {
-                            attRef.SetAttributeFromBlock(attDef, br.BlockTransform);
-                            attRef.Position = attDef.Position.TransformBy(br.BlockTransform);
-                            br.AttributeCollection.AppendAttribute(attRef);
-                            tr.AddNewlyCreatedDBObject(attRef, true);
-                        }
-                        catch
-                        {
-                            attRef.Dispose();
-                            throw;
-                        }
+                        attRef.SetAttributeFromBlock(attDef, br.BlockTransform);
+                        attRef.Position = attDef.Position.TransformBy(br.BlockTransform);
+                        br.AttributeCollection.AppendAttribute(attRef);
+                        tr.AddNewlyCreatedDBObject(attRef, true);
                     }
                 }
 
@@ -321,6 +345,65 @@ namespace SystemDiagram_AddConnectorModule.Logic
             {
                 br.Dispose();
                 throw;
+            }
+        }
+
+        /// <summary>
+        /// 删除所有标记圆(取消操作时调用)
+        /// </summary>
+        private void EraseAllCircles(Dictionary<Point3d, EndpointInfo> selected, Database db)
+        {
+            if (selected.Count == 0)
+                return;
+
+            Transaction tr = db.TransactionManager.StartTransaction();
+            try
+            {
+                foreach (var kvp in selected)
+                {
+                    if (kvp.Value.CircleId != ObjectId.Null && kvp.Value.CircleId.IsValid)
+                    {
+                        Circle c = (Circle)tr.GetObject(kvp.Value.CircleId, OpenMode.ForWrite, true);
+                        c.Erase();
+                    }
+                }
+                tr.Commit();
+            }
+            catch
+            {
+                tr.Abort();
+            }
+        }
+
+        // ========== 辅助类 ==========
+
+        /// <summary>
+        /// 已选端点信息
+        /// </summary>
+        private class EndpointInfo
+        {
+            public Point3d OtherEndpoint { get; set; }
+            public ObjectId CircleId { get; set; }
+        }
+
+        /// <summary>
+        /// Point3d 相等比较器(带容差)
+        /// </summary>
+        private class Point3dComparer : IEqualityComparer<Point3d>
+        {
+            public bool Equals(Point3d a, Point3d b)
+            {
+                return Math.Abs(a.X - b.X) < PointTolerance &&
+                       Math.Abs(a.Y - b.Y) < PointTolerance &&
+                       Math.Abs(a.Z - b.Z) < PointTolerance;
+            }
+
+            public int GetHashCode(Point3d pt)
+            {
+                int hx = Math.Round(pt.X, 3).GetHashCode();
+                int hy = Math.Round(pt.Y, 3).GetHashCode();
+                int hz = Math.Round(pt.Z, 3).GetHashCode();
+                return hx ^ (hy * 397) ^ (hz * 397 * 397);
             }
         }
     }
