@@ -1,0 +1,64 @@
+<Window x:Class="SystemDiagram_AddConnectorModule.UI.ConnectorDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="系统图接插件模块" Width="480" Height="560"
+        WindowStartupLocation="CenterScreen"
+        ResizeMode="CanResizeWithGrip"
+        Background="#F5F5F5"
+        Loaded="Window_Loaded">
+    <Window.Resources>
+        <Style x:Key="CategoryHeader" TargetType="TextBlock">
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Foreground" Value="#333333"/>
+            <Setter Property="Margin" Value="0,8,0,4"/>
+        </Style>
+        <Style x:Key="ConnectorItem" TargetType="RadioButton">
+            <Setter Property="Margin" Value="10,2,0,2"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Foreground" Value="#444444"/>
+            <Setter Property="GroupName" Value="Connectors"/>
+        </Style>
+        <Style x:Key="ActionButton" TargetType="Button">
+            <Setter Property="Padding" Value="20,8"/>
+            <Setter Property="Margin" Value="4,0"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- 标题 -->
+        <TextBlock Grid.Row="0" Text="选择接插件类型并绘制" FontSize="16" FontWeight="Bold"
+                   Foreground="#2196F3" Margin="0,0,0,8"/>
+
+        <!-- 接插件类型列表（按分类分组） -->
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Margin="0,0,0,8">
+            <StackPanel x:Name="ConnectorListPanel">
+                <!-- 分类和接插件将在代码后置中动态生成 -->
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- 操作按钮 -->
+        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,4,0,4">
+            <Button x:Name="BtnDraw" Content="绘制" Style="{StaticResource ActionButton}"
+                    Background="#4CAF50" Foreground="White" Click="BtnDraw_Click"/>
+            <Button x:Name="BtnClose" Content="关闭" Style="{StaticResource ActionButton}"
+                    Background="#f44336" Foreground="White" Click="BtnClose_Click"/>
+        </StackPanel>
+
+        <!-- 状态栏 -->
+        <Border Grid.Row="3" Background="#E0E0E0" CornerRadius="4" Padding="8,4" Margin="0,4,0,0">
+            <TextBlock x:Name="StatusText" Text="准备就绪。选择接插件类型后点击[绘制]按钮。"
+                       FontSize="11" Foreground="#666666"/>
+        </Border>
+    </Grid>
+</Window>

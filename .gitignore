@@ -1,0 +1,30 @@
+## 核心编译产物
+bin/
+obj/
+x64/
+x86/
+[Dd]ebug/
+[Rr]elease/
+
+## Visual Studio 专属
+.vs/
+*.user
+*.suo
+*.pdb
+*.cache
+*.tmp
+*.log
+
+## NuGet 包
+packages/
+*.nupkg
+
+## 测试与分析
+TestResults/
+*.psess
+*.vsp
+*.vspx
+
+## 发布输出
+artifacts/
+publish/
