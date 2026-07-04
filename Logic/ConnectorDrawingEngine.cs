@@ -158,6 +158,20 @@ namespace SystemDiagram_AddConnectorModule.Logic
         /// 未选中的端点 → 绘制红色圆(选中)
         /// 已选中的端点 → 删除圆(取消选择)
         /// </summary>
+        /*
+        修改方案（仅改动 ToggleEndpointsInRectangle 方法）
+            现有代码基础上，针对 Polyline 分支增加遍历所有顶点的逻辑。对于每个顶点，如果它在框选矩形内，则获取它的相邻顶点（按多段线顺序，前一个或后一个），并存入 selected 字典。
+
+            相邻顶点选择策略：
+
+            若顶点是起点（索引0），相邻顶点取索引1。
+
+            若顶点是终点（索引 NumberOfVertices-1），相邻顶点取索引 NumberOfVertices-2。
+
+            若顶点是中间点，我们默认取后一个顶点（索引+1），因为这样块会沿着线段前进方向放置，保证块位于该线段的内侧（不会超出线段端点）。你也可以根据业务需求改为取前一个，或者选择两者中 X 方向变化较大的一个，但这里先按“向后取”实现，逻辑清晰。
+
+
+        */
         private void ToggleEndpointsInRectangle(
             Point3d firstPt, Point3d secondPt,
             Editor ed, Database db,
