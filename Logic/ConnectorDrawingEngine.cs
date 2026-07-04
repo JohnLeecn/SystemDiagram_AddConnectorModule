@@ -175,7 +175,6 @@ namespace SystemDiagram_AddConnectorModule.Logic
                 return;
             }
 
-            // 收集本次框选中找到的所有唯一端点
             var foundEndpoints = new Dictionary<Point3d, Point3d>(new Point3dComparer());
 
             Transaction tr = db.TransactionManager.StartTransaction();
@@ -183,32 +182,49 @@ namespace SystemDiagram_AddConnectorModule.Logic
             {
                 foreach (SelectedObject selObj in selRes.Value)
                 {
-                    if (selObj == null)
-                        continue;
-
+                    if (selObj == null) continue;
                     Entity ent = (Entity)tr.GetObject(selObj.ObjectId, OpenMode.ForRead);
 
                     if (ent is Polyline pline)
                     {
-                        if (IsPointInRect(pline.StartPoint, minX, maxX, minY, maxY))
-                            foundEndpoints[pline.StartPoint] = pline.EndPoint;
-                        if (IsPointInRect(pline.EndPoint, minX, maxX, minY, maxY))
-                            foundEndpoints[pline.EndPoint] = pline.StartPoint;
+                        // ===== 升级点：遍历所有顶点 =====
+                        int count = pline.NumberOfVertices;
+                        for (int i = 0; i < count; i++)
+                        {
+                            Point3d vertex = pline.GetPoint3dAt(i);
+                            if (!IsPointInRect(vertex, minX, maxX, minY, maxY))
+                                continue;
+
+                            // 获取相邻顶点 (另一端)
+                            Point3d adjacent;
+                            if (i == 0)
+                                adjacent = pline.GetPoint3dAt(1);
+                            else if (i == count - 1)
+                                adjacent = pline.GetPoint3dAt(i - 1);
+                            else
+                                adjacent = pline.GetPoint3dAt(i + 1); // 取后一个，保证方向连续性
+
+                            // 如果该顶点还没被记录，则加入；若已存在则忽略（由后面toggle统一处理）
+                            if (!foundEndpoints.ContainsKey(vertex))
+                                foundEndpoints.Add(vertex, adjacent);
+                        }
                     }
                     else if (ent is Line line)
                     {
+                        // 原有Line处理保持不变
                         if (IsPointInRect(line.StartPoint, minX, maxX, minY, maxY))
                             foundEndpoints[line.StartPoint] = line.EndPoint;
                         if (IsPointInRect(line.EndPoint, minX, maxX, minY, maxY))
                             foundEndpoints[line.EndPoint] = line.StartPoint;
                     }
+                    // 其他类型实体可忽略
                 }
 
+                // ----- 以下切换逻辑（选中/取消）完全不变 -----
                 BlockTable bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
                 BlockTableRecord ms = (BlockTableRecord)tr.GetObject(
                     bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
 
-                // 切换每个唯一端点的选择状态
                 foreach (var kvp in foundEndpoints)
                 {
                     Point3d ep = kvp.Key;
@@ -216,7 +232,6 @@ namespace SystemDiagram_AddConnectorModule.Logic
 
                     if (selected.ContainsKey(ep))
                     {
-                        // 取消选择: 删除圆
                         ObjectId circleId = selected[ep].CircleId;
                         if (circleId != ObjectId.Null && circleId.IsValid)
                         {
@@ -228,7 +243,6 @@ namespace SystemDiagram_AddConnectorModule.Logic
                     }
                     else
                     {
-                        // 选中: 绘制红色圆标记
                         ObjectId circleId = DrawMarkerCircle(ep, tr, ms);
                         selected[ep] = new EndpointInfo
                         {
@@ -246,7 +260,7 @@ namespace SystemDiagram_AddConnectorModule.Logic
                 ed.WriteMessage("\n错误: " + ex.Message);
                 tr.Abort();
             }
-        }
+}
 
         /// <summary>
         /// 判断点是否在矩形内
@@ -283,17 +297,17 @@ namespace SystemDiagram_AddConnectorModule.Logic
         /// </summary>
         private Point3d CalculateInsertion(
             Point3d selectedEndpoint,
-            Point3d otherEndpoint)
-        {
-            Vector3d dir = otherEndpoint - selectedEndpoint;
+            Point3d otherEndpoint)   // ← 还原为两个 Point3d
+                {
+                    Vector3d dir = otherEndpoint - selectedEndpoint;
 
-            if (dir.X >= 0)
-                // 线段向右/上延伸 → 块放在端点右侧（内侧）
-                return selectedEndpoint + new Vector3d(10, 0, 0);
-            else
-                // 线段向左/下延伸 → 块放在端点处（块向左延伸覆盖内侧）
-                return selectedEndpoint;
-        }
+                    if (dir.X >= 0)
+                        // 线段向右/上延伸 → 块放在端点右侧（内侧）
+                        return selectedEndpoint + new Vector3d(10, 0, 0);
+                    else
+                        // 线段向左/下延伸 → 块放在端点处（块向左延伸覆盖内侧）
+                        return selectedEndpoint;
+                }
 
         /// <summary>
         /// 插入接插件属性块
